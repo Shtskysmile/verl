@@ -83,6 +83,7 @@ algorithm:
 async_training:
   # Keep this explicit to select the asynchronous weight-update policy.
   partial_rollout: false
+  drop_aborted: false
 trainer:
   total_epochs: 1
   total_training_steps: 10

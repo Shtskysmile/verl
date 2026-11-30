@@ -680,8 +680,77 @@ def test_sleep_keeps_external_kv_store_only_when_salted(rollout_mode, method, mo
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("vllm_version", ["0.29.0", "0.32.0"])
+def test_finish_completes_queued_and_preempted_requests_before_weight_update(monkeypatch, vllm_version):
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [])
+        server.engine = _QueuedEngine()
+        server.engine.server = server
+        monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", vllm_async_server.version.parse(vllm_version))
+        read_output = asyncio.Event()
+        generate_admitted = server._generate_admitted
+
+        async def delayed_output(**kwargs):
+            result = await generate_admitted(**kwargs)
+            await read_output.wait()
+            return result
+
+        monkeypatch.setattr(server, "_generate_admitted", delayed_output)
+        old = [asyncio.create_task(server.generate([1], {}, rid)) for rid in ("queued", "preempted")]
+        await asyncio.sleep(0.05)
+        prefix = _request_output([5], finish_reason=None)
+        prefix.finished = False
+        server.engine.queues["preempted"].put_nowait(prefix)
+
+        async def update_weights():
+            result = await server.finish_all_requests()
+            await server.set_global_steps(8)
+            return result
+
+        update = asyncio.create_task(update_weights())
+        await asyncio.sleep(0.05)
+        late = asyncio.create_task(server.generate([1], {}, "late"))
+        await asyncio.sleep(0.05)
+        assert server._submission_paused and server._admitting == 0
+        assert not update.done() and server.global_steps == 7
+        assert not late.done() and "late" not in server.engine.queues
+        assert server.engine.pause_calls == 0, "queued requests must keep being scheduled"
+
+        def complete(rid, tokens):
+            output = _request_output(tokens)
+            output.finished = True
+            server.engine.queues.pop(rid).put_nowait(output)
+            del server.engine.output_processor.request_states[rid]
+
+        complete("queued", [9])
+        await asyncio.sleep(0.05)
+        assert not update.done(), "a preempted request must finish on the old weights too"
+        complete("preempted", [5, 6])
+        result = await asyncio.wait_for(update, timeout=1)
+        assert result == {"finished_count": 2, "request_ids": ["queued", "preempted"]}
+        assert server.engine.pause_kwargs == [
+            {"mode": "wait", "clear_cache": True}
+            if vllm_version == "0.32.0"
+            else {"wait_for_inflight_requests": True, "clear_cache": True}
+        ]
+        assert server.engine.aborted == [] and server.engine.engine_aborts == []
+        assert not late.done(), "admission must remain closed through the weight update"
+
+        read_output.set()  # Consume old results only after the new weights are installed.
+        outputs = await asyncio.wait_for(asyncio.gather(*old), timeout=1)
+        assert [output.token_ids for output in outputs] == [[9], [5, 6]]
+        assert all(output.stop_reason == "completed" and output.extra_fields["global_steps"] == 7 for output in outputs)
+        await server.resume_generation()
+        await asyncio.sleep(0.05)
+        complete("late", [10])
+        assert (await asyncio.wait_for(late, timeout=1)).extra_fields["global_steps"] == 8
+
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize("partial_rollout", [True, False])
-def test_weight_update_aborts_and_resumes_or_discards(monkeypatch, partial_rollout):
+@pytest.mark.parametrize("drop_aborted", [True, False])
+def test_weight_update_waits_or_aborts_and_independently_drops(monkeypatch, partial_rollout, drop_aborted):
     async def main():
         server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [])
         server.config = replace(server.config, free_cache_engine=False)
@@ -723,6 +792,7 @@ def test_weight_update_aborts_and_resumes_or_discards(monkeypatch, partial_rollo
                     name: SimpleNamespace(remote=getattr(server, name))
                     for name in (
                         "abort_all_requests",
+                        "finish_all_requests",
                         "wait_for_requests_to_drain",
                         "release_kv_cache",
                         "resume_kv_cache",
@@ -751,6 +821,7 @@ def test_weight_update_aborts_and_resumes_or_discards(monkeypatch, partial_rollo
                 return []
 
         manager = object.__new__(checkpoint_engine_base.CheckpointEngineManager)
+        manager.partial_rollout = partial_rollout
         manager.backend = "nccl"
         manager.backend_cls = SimpleNamespace(support_publish_weights=False)
         manager.actor_wg = WorkerGroup()
@@ -770,7 +841,9 @@ def test_weight_update_aborts_and_resumes_or_discards(monkeypatch, partial_rollo
 
         monkeypatch.setattr(llm_server.LLMServerClient, "generate", generate)
         client = llm_server.FullyAsyncLLMServerClient(
-            config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=partial_rollout)),
+            config=SimpleNamespace(
+                async_training=SimpleNamespace(partial_rollout=partial_rollout, drop_aborted=drop_aborted)
+            ),
         )
         response = asyncio.create_task(client.generate(request_id="r", prompt_ids=[1, 2], sampling_params={}))
         await asyncio.wait_for(admitted.wait(), timeout=2)
@@ -779,27 +852,38 @@ def test_weight_update_aborts_and_resumes_or_discards(monkeypatch, partial_rollo
         server.engine.queues["r-1"].put_nowait(prefix)
         update = asyncio.create_task(manager.update_weights(global_steps=8))
 
+        if not partial_rollout:
+
+            async def wait_for_pause():
+                while not server._submission_paused:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(wait_for_pause(), timeout=2)
+            assert not transferring.is_set() and not response.done()
+            assert server.global_steps == 7
+            server.engine.complete("r-1", [5, 6])
+
         await asyncio.wait_for(transferring.wait(), timeout=2)
-        if partial_rollout:
+        if partial_rollout and not drop_aborted:
             await asyncio.wait_for(retrying.wait(), timeout=2)
             assert not response.done(), "Continuation must wait for the new weights"
-        else:
+        elif partial_rollout:
             with pytest.raises(llm_server.RolloutAbortedError):
                 await asyncio.wait_for(response, timeout=2)
-            assert attempts == 1, "Disabled continuation must not resubmit the aborted prefix"
-        assert server.engine.aborted == ["r-1"]
+            assert attempts == 1, "Dropping must not resubmit the aborted prefix"
+        assert server.engine.aborted == (["r-1"] if partial_rollout else [])
         assert server.global_steps == 7 and server._submission_paused
         assert server.engine.resume_calls == 0 and server.engine.prompts == [[1, 2]]
 
         install_weights.set()
         await asyncio.wait_for(update, timeout=2)
-        if partial_rollout:
+        if not partial_rollout or not drop_aborted:
             output = await asyncio.wait_for(response, timeout=2)
             assert output.token_ids == [5, 6] and output.stop_reason == "completed"
             assert output.extra_fields["finish_reason"] == "stop"
             assert output.extra_fields["min_global_steps"] == 7
-            assert output.extra_fields["max_global_steps"] == 8
-        assert server.engine.prompts == ([[1, 2], [1, 2, 5]] if partial_rollout else [[1, 2]])
+            assert output.extra_fields["max_global_steps"] == (8 if partial_rollout else 7)
+        assert server.engine.prompts == ([[1, 2], [1, 2, 5]] if partial_rollout and not drop_aborted else [[1, 2]])
         assert server.global_steps == 8 and server.engine.resume_calls == 1
 
     asyncio.run(main())

@@ -153,15 +153,21 @@ async def test_agent_loop_tq_postprocess_skips_rollout_topk_on_validate(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_reason", ["abort", "aborted"])
 @pytest.mark.parametrize("validate", [True, False])
-async def test_aborted_agent_output_is_rejected_before_scoring(monkeypatch, stop_reason, validate):
+async def test_custom_aborted_agent_output_can_be_scored_and_stored(monkeypatch, stop_reason, validate):
     worker = _DummyWorker(topk_log_probs=0)
+    output = _output({"stop_reason": stop_reason})
+    scored = []
 
-    async def must_not_score(*args, **kwargs):
-        pytest.fail("An aborted output must not reach reward scoring")
+    async def compute_score(outputs, **kwargs):
+        scored.extend(outputs)
+        for item in outputs:
+            item.reward_score = 1.0
 
-    worker._compute_score = must_not_score
-    with pytest.raises(RolloutAbortedError):
-        await _postprocess(monkeypatch, worker, [_output({}), _output({"stop_reason": stop_reason})], validate)
+    worker._compute_score = compute_score
+    fields = await _postprocess(monkeypatch, worker, output, validate)
+    assert scored == [output]
+    assert fields["extra_fields"][0]["stop_reason"] == stop_reason
+    assert fields["rm_scores"][0].sum().item() == 1.0
 
 
 @pytest.mark.asyncio
@@ -204,7 +210,7 @@ async def test_abort_discards_whole_group_after_siblings_settle_and_refills(monk
             super().__init__(topk_log_probs=0)
             self.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 4}}})
             self.client = FullyAsyncLLMServerClient(
-                config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False)),
+                config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False, drop_aborted=True)),
             )
 
         async def _compute_score(self, outputs, kwargs):

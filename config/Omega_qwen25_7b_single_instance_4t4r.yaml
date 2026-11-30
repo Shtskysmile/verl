@@ -77,8 +77,9 @@ reward:
 algorithm:
   adv_estimator: grpo
 async_training:
-  # Keep this explicit: omitting it makes the V1 client retry aborted replies.
+  # False finishes current requests before synchronizing weights.
   partial_rollout: false
+  drop_aborted: false
 trainer:
   total_epochs: 1
   total_training_steps: 10

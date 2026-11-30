@@ -96,7 +96,8 @@ def _client() -> FullyAsyncLLMServerClient:
 
 
 @pytest.mark.asyncio
-async def test_async_client_retries_rejection_and_returns_complete_response(monkeypatch):
+@pytest.mark.parametrize("partial_rollout", [True, False])
+async def test_async_client_retries_rejection_and_returns_complete_response(monkeypatch, partial_rollout):
     segments = [
         TokenOutput(token_ids=[], stop_reason="aborted", extra_fields={"global_steps": 6}),
         TokenOutput(token_ids=[101], stop_reason="abort", extra_fields={"global_steps": 7}),
@@ -104,7 +105,7 @@ async def test_async_client_retries_rejection_and_returns_complete_response(monk
     ]
     prompts_seen = _install_segments(monkeypatch, segments)
     client = FullyAsyncLLMServerClient(
-        config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=True)),
+        config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=partial_rollout, drop_aborted=False)),
         load_balancer_handle=None,
     )
 
@@ -117,22 +118,26 @@ async def test_async_client_retries_rejection_and_returns_complete_response(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_reason", ["abort", "aborted"])
-@pytest.mark.parametrize("token_ids", [[], [101], [101, 102]])
-@pytest.mark.parametrize("config_kind", ["namespace", "omegaconf"])
-async def test_disabled_partial_rollout_discards_abort_without_retry(monkeypatch, stop_reason, token_ids, config_kind):
+@pytest.mark.parametrize(
+    "partial_rollout,stop_reason,token_ids,config_kind",
+    [
+        (False, "aborted", [], "namespace"),
+        (True, "abort", [101], "omegaconf"),
+        (False, "aborted", [101, 102], "omegaconf"),
+        (True, "abort", [101, 102], "namespace"),
+    ],
+)
+async def test_drop_aborted_discards_without_retry(monkeypatch, partial_rollout, stop_reason, token_ids, config_kind):
     prompts_seen = _install_segments(monkeypatch, [TokenOutput(token_ids=token_ids, stop_reason=stop_reason)])
     config = (
-        OmegaConf.create({"async_training": {"partial_rollout": False}})
+        OmegaConf.create({"async_training": {"partial_rollout": partial_rollout, "drop_aborted": True}})
         if config_kind == "omegaconf"
-        else SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False))
+        else SimpleNamespace(async_training=SimpleNamespace(partial_rollout=partial_rollout, drop_aborted=True))
     )
-    client = FullyAsyncLLMServerClient(
-        config=config,
-    )
+    client = FullyAsyncLLMServerClient(config=config)
 
     # A full budget on an aborted result must not bypass dropping by becoming "length".
-    with pytest.raises(RolloutAbortedError, match="partial_rollout disabled"):
+    with pytest.raises(RolloutAbortedError, match="drop_aborted enabled"):
         await client.generate(request_id="r", prompt_ids=[1], sampling_params={"max_tokens": 2})
 
     assert prompts_seen == [[1]]
@@ -140,13 +145,13 @@ async def test_disabled_partial_rollout_discards_abort_without_retry(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_reason", ["completed", "length"])
-async def test_disabled_partial_rollout_keeps_normally_finished_response(monkeypatch, stop_reason):
+async def test_drop_aborted_keeps_normally_finished_response(monkeypatch, stop_reason):
     prompts_seen = _install_segments(
         monkeypatch,
         [TokenOutput(token_ids=[101], stop_reason=stop_reason, extra_fields={"global_steps": 7})],
     )
     client = FullyAsyncLLMServerClient(
-        config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False)),
+        config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False, drop_aborted=True)),
     )
 
     output = await client.generate(request_id="r", prompt_ids=[1], sampling_params={})

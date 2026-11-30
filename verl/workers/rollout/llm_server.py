@@ -41,7 +41,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 class RolloutAbortedError(RuntimeError):
-    """An unfinished rollout must be discarded instead of scored or trained."""
+    """An aborted rollout is discarded when drop_aborted is enabled."""
 
 
 class LLMServerClient:
@@ -278,7 +278,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 original_max_tokens = response_length
                 sampling_params[limit_key] = response_length
 
-        partial_rollout = getattr(getattr(self.config, "async_training", None), "partial_rollout", True)
+        drop_aborted = getattr(getattr(self.config, "async_training", None), "drop_aborted", False)
         final_output = TokenOutput(
             token_ids=[],
             log_probs=[],
@@ -305,10 +305,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 **kwargs,
             )
 
-            # Check before merging tokens or converting an exhausted budget to "length":
-            # even a nonempty abort is not a completed response when continuation is disabled.
-            if output.stop_reason in ("aborted", "abort") and not partial_rollout:
-                raise RolloutAbortedError(f"Rollout request {request_id} was aborted with partial_rollout disabled")
+            # Discard before merging or converting an exhausted budget to "length".
+            if output.stop_reason in ("aborted", "abort") and drop_aborted:
+                raise RolloutAbortedError(f"Rollout request {request_id} was aborted with drop_aborted enabled")
 
             # 2. merge output into final_output
             final_output.token_ids.extend(output.token_ids)
@@ -366,8 +365,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                     break
 
             # 4. check stop reason
-            # Partial rollout retains the prefix and retries after weight synchronization.
-            # Disabled continuation raises above so the caller can discard the prompt group.
+            # Retain the prefix and retry unless aborted responses are discarded above.
             if output.stop_reason not in ("aborted", "abort"):
                 break
 

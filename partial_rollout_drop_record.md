@@ -71,3 +71,33 @@ CPU 测试覆盖：True 续写；False 在 Namespace 和实际 OmegaConf 配置�
 实际 Hydra 配置与等待 False r02 仅 `trainer.default_local_dir` 不同；与 True r01 再多一个 `async_training.partial_rollout` 差异。模型、数据、学习率、采样参数、10 步及第 5/10 步完整 GSM8K 验证保持一致。数据丢弃和 refill 会改变实际训练题目与生成随机轨迹，配置一致不代表消费数据一致。
 
 日志中平均 `timing_s/update_weights` 为 7.317 秒，等待 r02 为 158.026 秒，True 为 9.005 秒；平均 `timing_s/step` 分别为 241.496、280.343、361.247 秒。这是计时字段对比，不能直接用来宣称包含验证、初始化在内的端到端效率优势，也不能据此推算被丢弃的 token 成本。
+
+## 提交范围与测试精简
+
+四份根目录分析记录已移出 Git 跟踪并加入 `.gitignore`，保留本地文件。删除重复的 manager/replica/server/client 联动测试，将 False abort 的 24 种组合缩为 3 个代表用例，保留空中断、非空中断、满预算中断，以及评分前拒绝、整组清理、sibling 全部结束后再发布失败、只补一次 prompt、True 续写和版本归属检查。训练代码未改动。精简后按上述五文件命令实际运行：74 passed、1 deselected（真实 Ray 快照集成测试），耗时 133.61 秒；相关 pre-commit 检查全部通过。
+
+## 代码质量审查
+
+按用户要求检查硬编码、防御判断、冗余与注释，并使用 superpowers 的 requesting-code-review 进行独立只读审查。未发现核心丢弃流程的 Critical/Important 问题。启动脚本从自身位置推导仓库目录，Python/CANN/ATB/shim 路径允许环境覆盖，PATH 跟随选定 Python；保留参考 Ascend 环境默认及训练配置。客户端每次生成只计算一次 abort 状态，删除重复 tasks 初始化，压缩续写预算与 prefix-cache 注释，版本元数据与 cache salt 使用同一次接入时捕获的版本。保留评分前 abort 检查，因为自定义 agent loop 可能绕过客户端。
+
+本轮重新运行相关五个 CPU 测试文件：74 passed、1 deselected，耗时 114.63 秒；全部相关 pre-commit 检查通过。模拟 Python 验证启动脚本迁移目录、环境覆盖、true/false 默认 RUN_ID、显式 RUN_ID 和参数转发，共 4 个用例通过，未启动训练。本轮质量整理和之前文档/测试精简均保持未提交。
+
+## 自定义 agent 输出兼容性修正
+
+按用户要求，移除 TQ 评分入口依据 extra_fields.stop_reason 拒绝输出的统一检查及对应测试。自定义 agent 返回的 aborted 元数据不再限制评分或写入；False 丢弃只在 FullyAsyncLLMServerClient 生成中断异常后，通过原有失败题组处理生效。保留实验日志中的 finish_reason/stop_reason 记录，作为诊断信息而非丢弃条件。这些记录来自早期复现实验提交 54393919；TokenOutput 原有 stop_reason，新增的是将元数据传递到单轮 AgentLoopOutput.extra_fields 和 rollout JSONL。trainer.rollout_data_dir=null 可关闭训练回答文件，trainer.validation_data_dir=null 可关闭验证回答文件，trainer.log_val_generations=0 可关闭验证样例展示；这些不会关闭指标或实际生成。
+
+删除重复 tasks 初始化仅保留 try 外的一次供异常处理访问；缓存 aborted 布尔值复用两处相同判断，不改变语义。在现有 top-k 输出存储测试中验证自定义 aborted 元数据可以写入，没有新增测试数量。本轮两文件 CPU 测试 24 passed，耗时 92.36 秒；相关 pre-commit 检查通过。修改未提交。
+## 2026-11-30：独立控制同步方式和中断丢弃的实验 baseline
+
+实验分支：`experiment/partial-rollout-controls`。保留等待完成实现，并新增 `async_training.drop_aborted`，默认 `false`。
+
+| partial_rollout | drop_aborted | 行为 |
+| --- | --- | --- |
+| false | false | 等待旧请求完成再同步；异常中断时保留前缀续写 |
+| false | true | 等待旧请求完成再同步；异常中断时丢弃题组并补样本 |
+| true | false | 同步前中断，保留前缀并在同步后续写 |
+| true | true | 同步前中断，丢弃题组并补样本 |
+
+中断丢弃仅在生成客户端生效，评分入口维持原生行为，自定义 agent 的 aborted 元数据不限制评分。历史实验记录按各自当时的实现解释，不随本次参数拆分改变。
+
+配置仍保留原来的 10 步和第 5/10 步验证；下一轮通过启动参数启用初始验证、每步验证和每步保存 checkpoint，先观察等待完成模式的首次掉点位置。额外验证和保存会改变异步时序，后续对照应采用相同诊断设置。

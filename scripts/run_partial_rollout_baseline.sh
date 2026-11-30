@@ -67,20 +67,17 @@ case "${1:-}" in
     true|false)
         BASELINE_CONFIG_NAME="${BASELINE_CONFIG_NAME}_partial_rollout_$1"
         RUN_VARIANT="$1"
-        if [[ "$1" == false ]]; then
-            RUN_VARIANT=false_drop
-        fi
-        export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_partial_rollout_${RUN_VARIANT}_r01}"
+        export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_partial_rollout_${RUN_VARIANT}_controls_r01}"
         shift
         ;;
     debug_false_repeat|debug_false_trace|debug_false_token_is|debug_true_trace)
         BASELINE_CONFIG_NAME="${BASELINE_CONFIG_NAME}_$1"
-        export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_${1}_r01}"
+        export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_${1}_controls_r01}"
         shift
         ;;
 esac
 
-export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_r02}"
+export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_controls_r01}"
 export VERL_FILE_LOGGER_ROOT="$REPO_DIR/outputs"
 RUN_DIR="$REPO_DIR/outputs/partial_rollout_repro/$RUN_ID"
 mkdir -p "$RUN_DIR"
