@@ -41,7 +41,7 @@ export PATH="/root/.local/conda/envs/verl/bin:$PATH"
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONNOUSERSITE=1 PIP_USER=0 PYTHONUNBUFFERED=1
 export VERL_PLATFORM=huawei VERL_LOGGING_LEVEL=INFO
-export ASCEND_GLOBAL_LOG_LEVEL=1 DENSE_ASCEND_LOG_LEVEL=1
+export DENSE_ASCEND_LOG_LEVEL=1
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 RAY_DEDUP_LOGS=0
 export VLLM_ASCEND_ENABLE_NZ=0
 export NO_PROXY='*' no_proxy='*'
@@ -66,13 +66,7 @@ BASELINE_CONFIG_NAME=Omega_qwen25_7b_single_instance_4t4r
 case "${1:-}" in
     true|false)
         BASELINE_CONFIG_NAME="${BASELINE_CONFIG_NAME}_partial_rollout_$1"
-        RUN_VARIANT="$1"
-        export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_partial_rollout_${RUN_VARIANT}_controls_r01}"
-        shift
-        ;;
-    debug_false_repeat|debug_false_trace|debug_false_token_is|debug_true_trace)
-        BASELINE_CONFIG_NAME="${BASELINE_CONFIG_NAME}_$1"
-        export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_${1}_controls_r01}"
+        export RUN_ID="${RUN_ID:-omega_qwen25_7b_single_instance_4t4r_partial_rollout_${1}_controls_r01}"
         shift
         ;;
 esac

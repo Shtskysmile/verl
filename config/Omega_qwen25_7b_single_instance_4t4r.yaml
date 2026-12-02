@@ -112,7 +112,6 @@ ray_kwargs:
     runtime_env:
       py_executable: /root/.local/conda/envs/verl/bin/python
       env_vars:
-        ASCEND_GLOBAL_LOG_LEVEL: '1'
         DENSE_ASCEND_LOG_LEVEL: '1'
         VERL_PLATFORM: huawei
         VERL_LOGGING_LEVEL: INFO
